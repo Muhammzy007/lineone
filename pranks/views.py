@@ -93,7 +93,7 @@ def crop_video_black_bars(input_path, output_path=None):
             "ffmpeg", "-hide_banner", "-y", "-i", input_path,
             "-vf", f"crop={w}:{h}:{x}:{y}",
             "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-c:a", "copy",
+            "-an",
             tmp_output
         ]
         crop_result = subprocess.run(crop_cmd, capture_output=True, text=True, timeout=600)
