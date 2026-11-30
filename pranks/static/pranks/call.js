@@ -1,4 +1,4 @@
-// (function () {
+(function () {
   const d = JSON.parse(document.getElementById("prank-data").textContent);
   const el = document.getElementById("screen");
   const isCreator = (window.PRANK_ROLE === "creator") || (d.role === "creator");
@@ -42,9 +42,9 @@
   let peerConnected = false;
   let lastSignalId = 0;
   let pollTimer = null;
+  let callStart = Date.now();
 
   const FULLBLEED_VIDEO_STYLE = "position:absolute;top:0;left:0;width:100vw;height:100vh;width:100dvw;height:100dvh;object-fit:cover;object-position:center;background:#000;";
-  const SMALL_VIDEO_STYLE = "height:100%;width:100%;object-fit:cover;";
 
   function ringStart() {
     try {
@@ -91,7 +91,6 @@
   window.addEventListener("pagehide", stopAllTracks);
   window.addEventListener("beforeunload", stopAllTracks);
 
-  // ---------- SIGNALLING HELPERS ----------
   function csrf() {
     const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
     return m ? decodeURIComponent(m[1]) : "";
@@ -154,7 +153,6 @@
     self.dataset.kind = selfIsVideo ? "video" : "self";
   }
 
-  // ---------- VICTIM PATH (unchanged flow) ----------
   function tap() {
     el.innerHTML = `<div class="flex h-full flex-col items-center justify-center gap-6 bg-slate-950 p-6 text-center">
       <div class="text-6xl">🎥</div>
@@ -214,13 +212,40 @@
   const spanOn = "rgba(255,255,255,0.2)";
   const spanOff = "rgba(239,68,68,0.55)";
 
-  let callStart = Date.now();
+  function attachControls(topBar, controls) {
+    function showControls() {
+      controlsVisible = true;
+      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
+      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
+      resetIdleTimer();
+    }
+    function hideControls() {
+      controlsVisible = false;
+      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
+      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
+    }
+    function resetIdleTimer() {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { hideControls(); }, 4000);
+    }
+    if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
+    bodyClickHandler = (e) => {
+      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
+      if (controlsVisible) { hideControls(); } else { showControls(); }
+    };
+    document.body.addEventListener("click", bodyClickHandler);
+    showControls();
+    return { showControls, hideControls, resetIdleTimer };
+  }
 
   async function startPeer(role) {
     try {
-      const r = await fetch("/api/turn-credentials/", { credentials: "same-origin" });
-      const j = await r.json();
-      const iceServers = (j && j.iceServers) ? j.iceServers : [{ urls: "stun:stun.l.google.com:19302" }];
+      let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+      try {
+        const r = await fetch("/api/turn-credentials/", { credentials: "same-origin" });
+        const j = await r.json();
+        if (j && j.iceServers && j.iceServers.length) iceServers = j.iceServers;
+      } catch (_) {}
       peerPc = new RTCPeerConnection({ iceServers });
       peerPc.onicecandidate = (e) => { if (e.candidate) postSignal(role, "ice", JSON.stringify(e.candidate)); };
       peerPc.ontrack = (e) => {
@@ -244,7 +269,6 @@
     } catch (_) {}
   }
 
-  // ---------- VICTIM SCREEN ----------
   function connected() {
     let sec = 0;
     const timeout = d.callTimeout || 0;
@@ -278,32 +302,7 @@
     startCameraAndMic(document.getElementById("self"));
     startPeer("victim");
 
-    const topBar = document.getElementById("top-bar");
-    const controls = document.getElementById("controls");
-
-    function showControls() {
-      controlsVisible = true;
-      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
-      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
-      resetIdleTimer();
-    }
-    function hideControls() {
-      controlsVisible = false;
-      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
-      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
-    }
-    function resetIdleTimer() {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { hideControls(); }, 4000);
-    }
-    if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
-    bodyClickHandler = (e) => {
-      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
-      if (controlsVisible) { hideControls(); } else { showControls(); }
-    };
-    document.body.addEventListener("click", bodyClickHandler);
-    showControls();
-
+    const controls = attachControls(document.getElementById("top-bar"), document.getElementById("controls"));
     const sw = makeSwitchButton(swapViews);
     el.querySelector(".relative").appendChild(sw);
 
@@ -315,7 +314,7 @@
       const sp = document.getElementById("spk-span");
       sp.style.background = speakerMuted ? spanOff : spanOn;
       sp.innerHTML = speakerMuted ? iconSpeakerOff : iconSpeakerOn;
-      resetIdleTimer();
+      controls.resetIdleTimer();
     };
     document.getElementById("btn-mic").onclick = () => {
       micMuted = !micMuted;
@@ -323,7 +322,7 @@
       const sp = document.getElementById("mic-span");
       sp.style.background = micMuted ? spanOff : spanOn;
       sp.innerHTML = micMuted ? iconMicOff : iconMicOn;
-      resetIdleTimer();
+      controls.resetIdleTimer();
     };
     document.getElementById("btn-camera").onclick = () => {
       cameraOff = !cameraOff;
@@ -331,7 +330,7 @@
       const sp = document.getElementById("cam-span");
       sp.style.background = cameraOff ? spanOff : spanOn;
       sp.innerHTML = cameraOff ? iconCamOff : iconCamOn;
-      resetIdleTimer();
+      controls.resetIdleTimer();
     };
 
     callTimer = setInterval(() => {
@@ -340,8 +339,6 @@
       if (t) t.textContent = `🔒 ${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
       if (timeout > 0 && sec >= timeout) {
         clearInterval(callTimer);
-        if (idleTimer) clearTimeout(idleTimer);
-        if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
         stopAllTracks();
         reveal(sec);
       }
@@ -349,16 +346,13 @@
 
     document.getElementById("end").onclick = () => {
       clearInterval(callTimer);
-      if (idleTimer) clearTimeout(idleTimer);
-      if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
       const dur = Math.floor((Date.now() - callStart) / 1000);
       stopAllTracks();
       reveal(dur);
     };
   }
 
-  // ---------- CREATOR SCREEN ----------
-  async function connectedCreator() {
+  function connectedCreator() {
     callStart = Date.now();
     let sec = 0;
     const timeout = d.callTimeout || 0;
@@ -387,36 +381,9 @@
 
     const up = document.getElementById("upload-preview");
     if (up && up.tagName === "VIDEO") up.play().catch(() => {});
+    startPeer("creator");
 
-    // Creator does NOT capture own camera; the upload preview is the "self".
-    // But we still need a peer connection to receive victim's stream.
-    await startPeer("creator");
-
-    const topBar = document.getElementById("top-bar");
-    const controls = document.getElementById("controls");
-    function showControls() {
-      controlsVisible = true;
-      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
-      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
-      resetIdleTimer();
-    }
-    function hideControls() {
-      controlsVisible = false;
-      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
-      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
-    }
-    function resetIdleTimer() {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { hideControls(); }, 4000);
-    }
-    if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
-    bodyClickHandler = (e) => {
-      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
-      if (controlsVisible) { hideControls(); } else { showControls(); }
-    };
-    document.body.addEventListener("click", bodyClickHandler);
-    showControls();
-
+    const controls = attachControls(document.getElementById("top-bar"), document.getElementById("controls"));
     const sw = makeSwitchButton(swapViews);
     el.querySelector(".relative").appendChild(sw);
 
@@ -428,21 +395,21 @@
       const sp = document.getElementById("spk-span");
       sp.style.background = speakerMuted ? spanOff : spanOn;
       sp.innerHTML = speakerMuted ? iconSpeakerOff : iconSpeakerOn;
-      resetIdleTimer();
+      controls.resetIdleTimer();
     };
     document.getElementById("btn-mic").onclick = () => {
       micMuted = !micMuted;
       const sp = document.getElementById("mic-span");
       sp.style.background = micMuted ? spanOff : spanOn;
       sp.innerHTML = micMuted ? iconMicOff : iconMicOn;
-      resetIdleTimer();
+      controls.resetIdleTimer();
     };
     document.getElementById("btn-camera").onclick = () => {
       cameraOff = !cameraOff;
       const sp = document.getElementById("cam-span");
       sp.style.background = cameraOff ? spanOff : spanOn;
       sp.innerHTML = cameraOff ? iconCamOff : iconCamOn;
-      resetIdleTimer();
+      controls.resetIdleTimer();
     };
 
     callTimer = setInterval(() => {
@@ -458,8 +425,6 @@
 
     document.getElementById("end").onclick = async () => {
       clearInterval(callTimer);
-      if (idleTimer) clearTimeout(idleTimer);
-      if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
       const dur = Math.floor((Date.now() - callStart) / 1000);
       try {
         await fetch(`/api/pranks/${d.id}/end/`, {
@@ -472,7 +437,6 @@
     };
   }
 
-  // ---------- REVEAL ----------
   function reveal(durSeconds) {
     clearInterval(callTimer);
     if (idleTimer) clearTimeout(idleTimer);
@@ -491,12 +455,9 @@
       <p class="text-sm text-slate-400">Duration ${durText}</p>
       <p class="mt-2 text-xs text-slate-500">Returning in 5 seconds…</p>
     </div>`;
-    setTimeout(() => {
-      window.location.href = isCreator ? "/dashboard/" : "/";
-    }, 5000);
+    setTimeout(() => { window.location.href = isCreator ? "/dashboard/" : "/"; }, 5000);
   }
 
-  // ---------- BOOT ----------
   if (isCreator) {
     connectedCreator();
   } else {
