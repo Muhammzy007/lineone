@@ -511,3 +511,15 @@ def api_state(request, pid):
         "room_state": prank.room_state,
         "end_reason": prank.end_reason,
     })
+
+
+# ===== Phase 1: end-call endpoint =====
+@login_required
+@require_http_methods(["POST"])
+def api_end(request, pid):
+    """Creator-only: mark the room ended so the victim's poller reveals."""
+    prank = get_object_or_404(Prank, pk=pid, owner=request.user)
+    Prank.objects.filter(pk=pid).update(
+        room_state="ended", ended_at=timezone.now(), end_reason="creator"
+    )
+    return _JsonResponse({"ok": True})

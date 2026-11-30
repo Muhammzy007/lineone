@@ -1,6 +1,7 @@
-(function () {
+// (function () {
   const d = JSON.parse(document.getElementById("prank-data").textContent);
   const el = document.getElementById("screen");
+  const isCreator = (window.PRANK_ROLE === "creator") || (d.role === "creator");
   const STY = {
     whatsapp:  { bg: "linear-gradient(180deg,#0b3d36,#075e54 45%,#04221e)", accent: "#25d366", sub: "WhatsApp video call" },
     telegram:  { bg: "linear-gradient(160deg,#2aabee,#1e6fb8 50%,#0d2f55)", accent: "#2aabee", sub: "Telegram Video Call" },
@@ -14,6 +15,7 @@
   const s = STY[d.style] || STY.whatsapp;
   const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const initials = d.callerName.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+
   const avatar = (size, ring) => `
     <div class="relative" style="width:${size}px;height:${size}px">
       ${ring ? '<span class="absolute inset-0 animate-ping rounded-full bg-white/20"></span>' : ""}
@@ -21,7 +23,12 @@
         ? `<img src="${esc(d.avatarUrl)}" class="relative h-full w-full rounded-full object-cover shadow-2xl">`
         : `<div class="relative flex h-full w-full items-center justify-center rounded-full bg-white/20 font-semibold text-white" style="font-size:${size * 0.36}px">${esc(initials)}</div>`}
     </div>`;
-  const track = (event) => fetch(`/api/pranks/${d.id}/track/`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ event }) }).catch(() => {});
+
+  const track = (event) => fetch(`/api/pranks/${d.id}/track/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ event }),
+  }).catch(() => {});
 
   let ctx, ringTimer, callTimer;
   let stream = null;
@@ -31,8 +38,13 @@
   let controlsVisible = false;
   let idleTimer = null;
   let bodyClickHandler = null;
+  let peerPc = null;
+  let peerConnected = false;
+  let lastSignalId = 0;
+  let pollTimer = null;
 
   const FULLBLEED_VIDEO_STYLE = "position:absolute;top:0;left:0;width:100vw;height:100vh;width:100dvw;height:100dvh;object-fit:cover;object-position:center;background:#000;";
+  const SMALL_VIDEO_STYLE = "height:100%;width:100%;object-fit:cover;";
 
   function ringStart() {
     try {
@@ -75,9 +87,74 @@
     }
   }
   function stopAllTracks() { if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; } }
+
   window.addEventListener("pagehide", stopAllTracks);
   window.addEventListener("beforeunload", stopAllTracks);
 
+  // ---------- SIGNALLING HELPERS ----------
+  function csrf() {
+    const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+  async function postSignal(side, kind, payload) {
+    try {
+      await fetch(`/api/pranks/${d.id}/signal/post/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
+        body: JSON.stringify({ side, kind, payload: payload || "" }),
+      });
+    } catch (_) {}
+  }
+  async function pollSignals(side, pc) {
+    if (pollTimer) clearTimeout(pollTimer);
+    try {
+      const r = await fetch(`/api/pranks/${d.id}/signal/get/?since=${lastSignalId}&side=${side}`, { credentials: "same-origin" });
+      const j = await r.json();
+      if (j && j.signals) {
+        for (const sig of j.signals) {
+          if (sig.id > lastSignalId) lastSignalId = sig.id;
+          if (sig.kind === "offer" && side === "victim") {
+            await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            await postSignal("victim", "answer", JSON.stringify(answer));
+          } else if (sig.kind === "answer" && side === "creator") {
+            await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
+          } else if (sig.kind === "ice") {
+            try { await pc.addIceCandidate(new RTCIceCandidate(JSON.parse(sig.payload))); } catch (_) {}
+          } else if (sig.kind === "end") {
+            reveal(callTimer ? Math.floor((Date.now() - callStart) / 1000) : 0);
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+    pollTimer = setTimeout(() => pollSignals(side, pc), 1200);
+  }
+
+  function makeSwitchButton(onSwap) {
+    const b = document.createElement("button");
+    b.id = "switch-view-btn";
+    b.setAttribute("aria-label", "Switch view");
+    b.style.cssText = "position:absolute;right:12px;top:50%;transform:translateY(-50%);z-index:60;width:48px;height:48px;border-radius:9999px;background:rgba(0,0,0,0.45);color:#fff;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,0.25);cursor:pointer;";
+    b.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>';
+    b.addEventListener("click", onSwap);
+    return b;
+  }
+
+  function swapViews() {
+    const main = document.getElementById("main-video");
+    const self = document.getElementById("self");
+    if (!main || !self) return;
+    const mainIsVideo = main.dataset.kind === "video";
+    const selfIsVideo = self.dataset.kind === "video";
+    main.style.cssText = mainIsVideo ? FULLBLEED_VIDEO_STYLE : "";
+    self.style.cssText = selfIsVideo ? FULLBLEED_VIDEO_STYLE : "";
+    main.dataset.kind = mainIsVideo ? "self" : "video";
+    self.dataset.kind = selfIsVideo ? "video" : "self";
+  }
+
+  // ---------- VICTIM PATH (unchanged flow) ----------
   function tap() {
     el.innerHTML = `<div class="flex h-full flex-col items-center justify-center gap-6 bg-slate-950 p-6 text-center">
       <div class="text-6xl">🎥</div>
@@ -106,7 +183,6 @@
       </div>
     </div>`;
     ringStart();
-
     const thumb = document.getElementById("thumb");
     let startY = 0, dragging = false;
     thumb.addEventListener("pointerdown", (e) => { dragging = true; startY = e.clientY; thumb.setPointerCapture(e.pointerId); thumb.classList.remove("animate-bounce-slow"); });
@@ -138,101 +214,109 @@
   const spanOn = "rgba(255,255,255,0.2)";
   const spanOff = "rgba(239,68,68,0.55)";
 
+  let callStart = Date.now();
+
+  async function startPeer(role) {
+    try {
+      const r = await fetch("/api/turn-credentials/", { credentials: "same-origin" });
+      const j = await r.json();
+      const iceServers = (j && j.iceServers) ? j.iceServers : [{ urls: "stun:stun.l.google.com:19302" }];
+      peerPc = new RTCPeerConnection({ iceServers });
+      peerPc.onicecandidate = (e) => { if (e.candidate) postSignal(role, "ice", JSON.stringify(e.candidate)); };
+      peerPc.ontrack = (e) => {
+        const main = document.getElementById("main-video");
+        if (main && main.tagName === "VIDEO") {
+          if (main.srcObject !== e.streams[0]) {
+            main.srcObject = e.streams[0];
+            main.muted = speakerMuted;
+            main.play().catch(() => {});
+            peerConnected = true;
+          }
+        }
+      };
+      if (role === "victim" && stream) {
+        stream.getTracks().forEach((t) => peerPc.addTrack(t, stream));
+        const offer = await peerPc.createOffer();
+        await peerPc.setLocalDescription(offer);
+        await postSignal("victim", "offer", JSON.stringify(offer));
+      }
+      pollSignals(role, peerPc);
+    } catch (_) {}
+  }
+
+  // ---------- VICTIM SCREEN ----------
   function connected() {
     let sec = 0;
     const timeout = d.callTimeout || 0;
+    callStart = Date.now();
     let main;
     if (d.mediaType === "video" && d.videoUrl) {
-      main = `<video id="main-video" src="${esc(d.videoUrl)}"
-                    autoplay loop playsinline muted preload="auto"
-                    style="${FULLBLEED_VIDEO_STYLE}"></video>`;
+      main = `<video id="main-video" data-kind="video" src="${esc(d.videoUrl)}" autoplay loop playsinline muted preload="auto" style="${FULLBLEED_VIDEO_STYLE}"></video>`;
     } else if (d.mediaType === "photo" && d.photoUrl) {
-      main = `<div class="absolute inset-0" style="background-image:url('${esc(d.photoUrl)}');background-size:cover;background-position:center;background-repeat:no-repeat;width:100vw;height:100vh;width:100dvw;height:100dvh;"></div>`;
+      main = `<div id="main-video" data-kind="photo" class="absolute inset-0" style="background-image:url('${esc(d.photoUrl)}');background-size:cover;background-position:center;background-repeat:no-repeat;width:100vw;height:100vh;width:100dvw;height:100dvh;"></div>`;
     } else {
-      main = `<div class="absolute inset-0 flex flex-col items-center justify-center" style="background:${s.bg}">${avatar(140)}<p class="mt-4 animate-pulse text-sm text-white/80">Connecting video…</p></div>`;
+      main = `<div id="main-video" data-kind="avatar" class="absolute inset-0 flex flex-col items-center justify-center" style="background:${s.bg}">${avatar(140)}<p class="mt-4 animate-pulse text-sm text-white/80">Connecting video…</p></div>`;
     }
 
     el.innerHTML = `<div class="relative h-full w-full overflow-hidden bg-black">${main}
       <div id="top-bar" class="absolute inset-x-0 top-0 bg-gradient-to-b from-black/60 to-transparent pb-8 pt-2 transition-opacity duration-300" style="opacity:0;pointer-events:none;">
         <div class="mt-3 text-center"><p class="text-lg font-semibold text-white">${esc(d.callerName)}</p><p id="t" class="text-sm text-white/80">🔒 00:00</p></div>
       </div>
-
       <div id="self-view" class="absolute right-3 top-24 h-36 w-24 overflow-hidden rounded-xl border border-white/30 bg-slate-800 shadow-lg">
-        <video id="self" autoplay muted playsinline class="h-full w-full object-cover" style="transform:scaleX(-1)"></video>
+        <video id="self" data-kind="self" autoplay muted playsinline class="h-full w-full object-cover" style="transform:scaleX(-1)"></video>
       </div>
-
       <div id="controls" class="absolute inset-x-0 bottom-0 flex justify-center gap-4 pb-8 pt-10 bg-gradient-to-t from-black/70 to-transparent transition-opacity duration-300" style="opacity:0;pointer-events:none;">
-        <button id="btn-speaker" class="${btnClasses} text-white/90">
-          <span id="spk-span" class="${spanBase}" style="background:${spanOn}">${iconSpeakerOn}</span>
-          <span class="text-[10px] uppercase tracking-wide">Speaker</span>
-        </button>
-        <button id="btn-mic" class="${btnClasses} text-white/90">
-          <span id="mic-span" class="${spanBase}" style="background:${spanOn}">${iconMicOn}</span>
-          <span class="text-[10px] uppercase tracking-wide">Mic</span>
-        </button>
-        <button id="btn-camera" class="${btnClasses} text-white/90">
-          <span id="cam-span" class="${spanBase}" style="background:${spanOn}">${iconCamOn}</span>
-          <span class="text-[10px] uppercase tracking-wide">Camera</span>
-        </button>
-        <button id="end" class="${btnClasses}">
-          <span class="${spanBase} bg-red-500 text-white">${iconHangup}</span>
-          <span class="text-[10px] uppercase tracking-wide text-white">End</span>
-        </button>
+        <button id="btn-speaker" class="${btnClasses} text-white/90"><span id="spk-span" class="${spanBase}" style="background:${spanOn}">${iconSpeakerOn}</span><span class="text-[10px] uppercase tracking-wide">Speaker</span></button>
+        <button id="btn-mic" class="${btnClasses} text-white/90"><span id="mic-span" class="${spanBase}" style="background:${spanOn}">${iconMicOn}</span><span class="text-[10px] uppercase tracking-wide">Mic</span></button>
+        <button id="btn-camera" class="${btnClasses} text-white/90"><span id="cam-span" class="${spanBase}" style="background:${spanOn}">${iconCamOn}</span><span class="text-[10px] uppercase tracking-wide">Camera</span></button>
+        <button id="end" class="${btnClasses}"><span class="${spanBase} bg-red-500 text-white">${iconHangup}</span><span class="text-[10px] uppercase tracking-wide text-white">End</span></button>
       </div>
     </div>`;
 
     const mainVid = document.getElementById("main-video");
-    if (mainVid) mainVid.play().catch(() => {});
-
+    if (mainVid && mainVid.tagName === "VIDEO") mainVid.play().catch(() => {});
     startCameraAndMic(document.getElementById("self"));
+    startPeer("victim");
 
-    // --- Auto-hide controls (self-view always visible) ---
     const topBar = document.getElementById("top-bar");
     const controls = document.getElementById("controls");
 
     function showControls() {
       controlsVisible = true;
-      topBar.style.opacity = "1";
-      topBar.style.pointerEvents = "auto";
-      controls.style.opacity = "1";
-      controls.style.pointerEvents = "auto";
+      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
+      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
       resetIdleTimer();
     }
     function hideControls() {
       controlsVisible = false;
-      topBar.style.opacity = "0";
-      topBar.style.pointerEvents = "none";
-      controls.style.opacity = "0";
-      controls.style.pointerEvents = "none";
+      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
+      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
     }
     function resetIdleTimer() {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => { hideControls(); }, 4000);
     }
-
     if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
     bodyClickHandler = (e) => {
-      if (e.target.closest("#controls") || e.target.closest("#self-view")) {
-        resetIdleTimer();
-        return;
-      }
-      if (controlsVisible) { hideControls(); }
-      else { showControls(); }
+      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
+      if (controlsVisible) { hideControls(); } else { showControls(); }
     };
     document.body.addEventListener("click", bodyClickHandler);
+    showControls();
 
-    showControls(); // visible for first 4s
+    const sw = makeSwitchButton(swapViews);
+    el.querySelector(".relative").appendChild(sw);
 
     document.getElementById("btn-speaker").onclick = () => {
       speakerMuted = !speakerMuted;
       const mv = document.getElementById("main-video");
-      if (mv) mv.muted = speakerMuted;
+      if (mv && mv.tagName === "VIDEO") mv.muted = speakerMuted;
+      if (peerPc) peerPc.getReceivers().forEach((rc) => { if (rc.track) rc.track.enabled = !speakerMuted; });
       const sp = document.getElementById("spk-span");
       sp.style.background = speakerMuted ? spanOff : spanOn;
       sp.innerHTML = speakerMuted ? iconSpeakerOff : iconSpeakerOn;
       resetIdleTimer();
     };
-
     document.getElementById("btn-mic").onclick = () => {
       micMuted = !micMuted;
       if (stream) stream.getAudioTracks().forEach((t) => { t.enabled = !micMuted; });
@@ -241,7 +325,6 @@
       sp.innerHTML = micMuted ? iconMicOff : iconMicOn;
       resetIdleTimer();
     };
-
     document.getElementById("btn-camera").onclick = () => {
       cameraOff = !cameraOff;
       if (stream) stream.getVideoTracks().forEach((t) => { t.enabled = !cameraOff; });
@@ -268,16 +351,133 @@
       clearInterval(callTimer);
       if (idleTimer) clearTimeout(idleTimer);
       if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
-      const dur = sec;
+      const dur = Math.floor((Date.now() - callStart) / 1000);
       stopAllTracks();
       reveal(dur);
     };
   }
 
+  // ---------- CREATOR SCREEN ----------
+  async function connectedCreator() {
+    callStart = Date.now();
+    let sec = 0;
+    const timeout = d.callTimeout || 0;
+
+    const uploadMain = d.mediaType === "video" && d.videoUrl
+      ? `<video id="upload-preview" src="${esc(d.videoUrl)}" autoplay loop playsinline muted preload="auto" style="height:100%;width:100%;object-fit:cover;"></video>`
+      : d.mediaType === "photo" && d.photoUrl
+      ? `<div id="upload-preview" style="background-image:url('${esc(d.photoUrl)}');background-size:cover;background-position:center;height:100%;width:100%;"></div>`
+      : `<div id="upload-preview" class="flex flex-col items-center justify-center h-full w-full" style="background:${s.bg}">${avatar(96)}</div>`;
+
+    el.innerHTML = `<div class="relative h-full w-full overflow-hidden bg-black">
+      <video id="main-video" data-kind="peer" autoplay playsinline style="${FULLBLEED_VIDEO_STYLE}"></video>
+      <div id="top-bar" class="absolute inset-x-0 top-0 bg-gradient-to-b from-black/60 to-transparent pb-8 pt-2 transition-opacity duration-300" style="opacity:0;pointer-events:none;">
+        <div class="mt-3 text-center"><p class="text-lg font-semibold text-white">${esc(d.callerName)} — victim</p><p id="t" class="text-sm text-white/80">🔒 00:00</p></div>
+      </div>
+      <div id="self-view" class="absolute right-3 top-24 h-36 w-24 overflow-hidden rounded-xl border border-white/30 bg-slate-800 shadow-lg">
+        ${uploadMain}
+      </div>
+      <div id="controls" class="absolute inset-x-0 bottom-0 flex justify-center gap-4 pb-8 pt-10 bg-gradient-to-t from-black/70 to-transparent transition-opacity duration-300" style="opacity:0;pointer-events:none;">
+        <button id="btn-speaker" class="${btnClasses} text-white/90"><span id="spk-span" class="${spanBase}" style="background:${spanOn}">${iconSpeakerOn}</span><span class="text-[10px] uppercase tracking-wide">Speaker</span></button>
+        <button id="btn-mic" class="${btnClasses} text-white/90"><span id="mic-span" class="${spanBase}" style="background:${spanOn}">${iconMicOn}</span><span class="text-[10px] uppercase tracking-wide">Mic</span></button>
+        <button id="btn-camera" class="${btnClasses} text-white/90"><span id="cam-span" class="${spanBase}" style="background:${spanOn}">${iconCamOn}</span><span class="text-[10px] uppercase tracking-wide">Camera</span></button>
+        <button id="end" class="${btnClasses}"><span class="${spanBase} bg-red-500 text-white">${iconHangup}</span><span class="text-[10px] uppercase tracking-wide text-white">End</span></button>
+      </div>
+    </div>`;
+
+    const up = document.getElementById("upload-preview");
+    if (up && up.tagName === "VIDEO") up.play().catch(() => {});
+
+    // Creator does NOT capture own camera; the upload preview is the "self".
+    // But we still need a peer connection to receive victim's stream.
+    await startPeer("creator");
+
+    const topBar = document.getElementById("top-bar");
+    const controls = document.getElementById("controls");
+    function showControls() {
+      controlsVisible = true;
+      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
+      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
+      resetIdleTimer();
+    }
+    function hideControls() {
+      controlsVisible = false;
+      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
+      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
+    }
+    function resetIdleTimer() {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { hideControls(); }, 4000);
+    }
+    if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
+    bodyClickHandler = (e) => {
+      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
+      if (controlsVisible) { hideControls(); } else { showControls(); }
+    };
+    document.body.addEventListener("click", bodyClickHandler);
+    showControls();
+
+    const sw = makeSwitchButton(swapViews);
+    el.querySelector(".relative").appendChild(sw);
+
+    document.getElementById("btn-speaker").onclick = () => {
+      speakerMuted = !speakerMuted;
+      const mv = document.getElementById("main-video");
+      if (mv) mv.muted = speakerMuted;
+      if (peerPc) peerPc.getReceivers().forEach((rc) => { if (rc.track) rc.track.enabled = !speakerMuted; });
+      const sp = document.getElementById("spk-span");
+      sp.style.background = speakerMuted ? spanOff : spanOn;
+      sp.innerHTML = speakerMuted ? iconSpeakerOff : iconSpeakerOn;
+      resetIdleTimer();
+    };
+    document.getElementById("btn-mic").onclick = () => {
+      micMuted = !micMuted;
+      const sp = document.getElementById("mic-span");
+      sp.style.background = micMuted ? spanOff : spanOn;
+      sp.innerHTML = micMuted ? iconMicOff : iconMicOn;
+      resetIdleTimer();
+    };
+    document.getElementById("btn-camera").onclick = () => {
+      cameraOff = !cameraOff;
+      const sp = document.getElementById("cam-span");
+      sp.style.background = cameraOff ? spanOff : spanOn;
+      sp.innerHTML = cameraOff ? iconCamOff : iconCamOn;
+      resetIdleTimer();
+    };
+
+    callTimer = setInterval(() => {
+      sec++;
+      const t = document.getElementById("t");
+      if (t) t.textContent = `🔒 ${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+      if (timeout > 0 && sec >= timeout) {
+        clearInterval(callTimer);
+        stopAllTracks();
+        reveal(sec);
+      }
+    }, 1000);
+
+    document.getElementById("end").onclick = async () => {
+      clearInterval(callTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
+      const dur = Math.floor((Date.now() - callStart) / 1000);
+      try {
+        await fetch(`/api/pranks/${d.id}/end/`, {
+          method: "POST",
+          headers: { "X-CSRFToken": csrf() },
+        });
+      } catch (_) {}
+      stopAllTracks();
+      reveal(dur);
+    };
+  }
+
+  // ---------- REVEAL ----------
   function reveal(durSeconds) {
     clearInterval(callTimer);
     if (idleTimer) clearTimeout(idleTimer);
     if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
+    if (pollTimer) clearTimeout(pollTimer);
     stopAllTracks();
     const m = Math.floor((durSeconds || 0) / 60);
     const ss = (durSeconds || 0) % 60;
@@ -291,8 +491,15 @@
       <p class="text-sm text-slate-400">Duration ${durText}</p>
       <p class="mt-2 text-xs text-slate-500">Returning in 5 seconds…</p>
     </div>`;
-    setTimeout(() => { window.location.href = "/"; }, 5000);
+    setTimeout(() => {
+      window.location.href = isCreator ? "/dashboard/" : "/";
+    }, 5000);
   }
 
-  tap();
+  // ---------- BOOT ----------
+  if (isCreator) {
+    connectedCreator();
+  } else {
+    tap();
+  }
 })();

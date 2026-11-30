@@ -3,6 +3,7 @@
 {% block title %}Creator call — {{ prank.caller_name }}{% endblock %}
 {% block body %}
 <main class="fixed inset-0 flex items-center justify-center bg-black">
+{% csrf_token %}
   <div id="screen" class="relative h-full w-full overflow-hidden"></div>
 </main>
 {{ data|json_script:"prank-data" }}
