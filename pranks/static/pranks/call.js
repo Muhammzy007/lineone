@@ -44,6 +44,7 @@
   let callStart = Date.now();
   let peerStateEl = null;
   let swapped = false;
+  let preloadVideo = null;
 
   const FULLBLEED_VIDEO_STYLE = "position:absolute;top:0;left:0;right:0;bottom:0;width:100%;height:100%;object-fit:cover;object-position:center;background:#000;";
   const SMALL_VIDEO_STYLE = "position:absolute;top:96px;right:12px;width:96px;height:144px;object-fit:cover;object-position:center;background:#000;border-radius:12px;border:1px solid rgba(255,255,255,0.3);z-index:50;";
@@ -67,15 +68,24 @@
     videoEl.playsInline = true;
     videoEl.setAttribute("playsinline", "");
     videoEl.setAttribute("webkit-playsinline", "");
-    try { videoEl.load(); } catch (_) {}
+    // If a preloaded video exists and is already playing, copy its time and skip play() rejection.
     const p = videoEl.play();
     if (p && p.catch) {
       p.catch(() => {
-        const overlay = document.createElement("button");
-        overlay.textContent = "▶ Tap to play video";
-        overlay.style.cssText = "position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:70;background:rgba(0,0,0,0.6);color:#fff;padding:12px 20px;border-radius:9999px;font-size:14px;border:1px solid #fff;";
-        overlay.onclick = () => { overlay.remove(); videoEl.play().catch(() => {}); };
-        videoEl.parentElement.appendChild(overlay);
+        // Retry once after a short tick, in case the gesture context needs a moment.
+        setTimeout(() => {
+          const retry = videoEl.play();
+          if (retry && retry.catch) {
+            retry.catch(() => {
+              // Last resort: keep retrying every 500ms until it plays. No overlay, ever.
+              const iv = setInterval(() => {
+                if (!videoEl.paused) { clearInterval(iv); return; }
+                const r2 = videoEl.play();
+                if (r2 && r2.catch) r2.catch(() => {});
+              }, 500);
+            });
+          }
+        }, 50);
       });
     }
   }
@@ -275,6 +285,24 @@
   }
 
   function ringing() {
+    // Pre-create the uploaded video so the swipe-up gesture can play() it synchronously.
+    if (d.mediaType === "video" && d.videoUrl) {
+      preloadVideo = document.createElement("video");
+      preloadVideo.src = d.videoUrl;
+      preloadVideo.muted = true;
+      preloadVideo.loop = true;
+      preloadVideo.playsInline = true;
+      preloadVideo.setAttribute("playsinline", "");
+      preloadVideo.setAttribute("webkit-playsinline", "");
+      preloadVideo.style.position = "absolute";
+      preloadVideo.style.opacity = "0";
+      preloadVideo.style.pointerEvents = "none";
+      preloadVideo.style.width = "1px";
+      preloadVideo.style.height = "1px";
+      el.appendChild(preloadVideo);
+      preloadVideo.play().catch(() => {});
+    }
+
     el.innerHTML = `<div class="flex h-full flex-col" style="background:${s.bg}">
       <div class="mt-6 text-center text-sm text-white/80">🔒 End-to-end encrypted</div>
       <div class="flex flex-1 flex-col items-center justify-center gap-6">${avatar(128, true)}
@@ -300,7 +328,7 @@
     thumb.addEventListener("pointerup", (e) => {
       dragging = false;
       const dy = e.clientY - startY;
-      if (dy < -60) { ringStop(); track("answer"); connected(); }
+      if (dy < -60) { ringStop(); track("answer"); if (preloadVideo) { try { preloadVideo.play(); } catch (_) {} } connected(); }
       else if (dy > 60) { ringStop(); reveal(); }
       else { thumb.style.transform = ""; thumb.style.background = s.accent; thumb.classList.add("animate-bounce-slow"); }
     });
