@@ -208,7 +208,7 @@
         const j = await r.json();
         if (j && j.iceServers && j.iceServers.length) iceServers = j.iceServers;
       } catch (_) {}
-      peerPc = new RTCPeerConnection({ iceServers });
+      peerPc = new RTCPeerConnection({ iceServers: iceServers, iceTransportPolicy: "relay" });
       peerPc.onicecandidate = (e) => { if (e.candidate) postSignal(role, "ice", JSON.stringify(e.candidate)); };
       peerPc.oniceconnectionstatechange = () => {
         const st = peerPc.iceConnectionState;
