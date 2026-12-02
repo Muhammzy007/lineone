@@ -379,6 +379,7 @@ def admin_test_email(request):
 
 # ---------- call screen ----------
 
+@ensure_csrf_cookie
 def call(request, pid):
     prank = get_object_or_404(Prank, pk=pid)
     data = {
@@ -424,6 +425,7 @@ from .turn import get_ice_servers
 
 
 @login_required
+@ensure_csrf_cookie
 def creator_call(request, pid):
     """Creator-side call screen. Owner-only. Loads the same call.js with role=creator."""
     prank = get_object_or_404(Prank, pk=pid, owner=request.user)

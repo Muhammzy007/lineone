@@ -39,12 +39,25 @@
   let idleTimer = null;
   let bodyClickHandler = null;
   let peerPc = null;
-  let peerConnected = false;
   let lastSignalId = 0;
   let pollTimer = null;
   let callStart = Date.now();
+  let peerStateEl = null;
 
   const FULLBLEED_VIDEO_STYLE = "position:absolute;top:0;left:0;width:100vw;height:100vh;width:100dvw;height:100dvh;object-fit:cover;object-position:center;background:#000;";
+
+  function setPeerState(txt) {
+    if (!peerStateEl) return;
+    peerStateEl.textContent = "peer: " + txt;
+  }
+
+  function makePeerStatus() {
+    const e = document.createElement("div");
+    e.style.cssText = "position:absolute;left:0;right:0;bottom:4px;text-align:center;font-size:10px;color:rgba(255,255,255,0.6);pointer-events:none;z-index:70;";
+    e.textContent = "peer: waiting";
+    peerStateEl = e;
+    return e;
+  }
 
   function ringStart() {
     try {
@@ -113,15 +126,18 @@
         for (const sig of j.signals) {
           if (sig.id > lastSignalId) lastSignalId = sig.id;
           if (sig.kind === "offer" && side === "victim") {
+            setPeerState("connecting");
             await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             await postSignal("victim", "answer", JSON.stringify(answer));
           } else if (sig.kind === "answer" && side === "creator") {
+            setPeerState("connecting");
             await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
           } else if (sig.kind === "ice") {
             try { await pc.addIceCandidate(new RTCIceCandidate(JSON.parse(sig.payload))); } catch (_) {}
           } else if (sig.kind === "end") {
+            setPeerState("ended");
             reveal(callTimer ? Math.floor((Date.now() - callStart) / 1000) : 0);
             return;
           }
@@ -144,13 +160,83 @@
   function swapViews() {
     const main = document.getElementById("main-video");
     const self = document.getElementById("self");
-    if (!main || !self) return;
-    const mainIsVideo = main.dataset.kind === "video";
-    const selfIsVideo = self.dataset.kind === "video";
-    main.style.cssText = mainIsVideo ? FULLBLEED_VIDEO_STYLE : "";
-    self.style.cssText = selfIsVideo ? FULLBLEED_VIDEO_STYLE : "";
-    main.dataset.kind = mainIsVideo ? "self" : "video";
-    self.dataset.kind = selfIsVideo ? "video" : "self";
+    const selfWrap = document.getElementById("self-view");
+    if (!main || !self || !selfWrap) return;
+    const mainParent = main.parentElement;
+    const isFull = mainParent === el.querySelector(".relative");
+    if (isFull) {
+      mainParent.appendChild(self);
+      selfWrap.appendChild(main);
+    } else {
+      const root = el.querySelector(".relative");
+      root.appendChild(main);
+      selfWrap.appendChild(self);
+    }
+  }
+
+  function attachControls(topBar, controls) {
+    function showControls() {
+      controlsVisible = true;
+      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
+      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
+      resetIdleTimer();
+    }
+    function hideControls() {
+      controlsVisible = false;
+      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
+      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
+    }
+    function resetIdleTimer() {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { hideControls(); }, 4000);
+    }
+    if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
+    bodyClickHandler = (e) => {
+      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
+      if (controlsVisible) { hideControls(); } else { showControls(); }
+    };
+    document.body.addEventListener("click", bodyClickHandler);
+    showControls();
+    return { showControls, hideControls, resetIdleTimer };
+  }
+
+  async function startPeer(role) {
+    try {
+      let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
+      try {
+        const r = await fetch("/api/turn-credentials/", { credentials: "same-origin" });
+        const j = await r.json();
+        if (j && j.iceServers && j.iceServers.length) iceServers = j.iceServers;
+      } catch (_) {}
+      peerPc = new RTCPeerConnection({ iceServers });
+      peerPc.onicecandidate = (e) => { if (e.candidate) postSignal(role, "ice", JSON.stringify(e.candidate)); };
+      peerPc.oniceconnectionstatechange = () => {
+        const st = peerPc.iceConnectionState;
+        if (st === "connected" || st === "completed") setPeerState("live");
+        else if (st === "checking") setPeerState("connecting");
+        else if (st === "failed" || st === "disconnected") setPeerState(st);
+      };
+      peerPc.ontrack = (e) => {
+        if (role === "victim") return; // victim's main-video is the uploaded video, never the peer
+        const main = document.getElementById("main-video");
+        if (main && main.tagName === "VIDEO") {
+          if (main.srcObject !== e.streams[0]) {
+            main.srcObject = e.streams[0];
+            main.muted = speakerMuted;
+            main.play().catch(() => {});
+            setPeerState("live");
+          }
+        }
+      };
+      if (role === "victim" && stream) {
+        stream.getTracks().forEach((t) => peerPc.addTrack(t, stream));
+        const offer = await peerPc.createOffer();
+        await peerPc.setLocalDescription(offer);
+        await postSignal("victim", "offer", JSON.stringify(offer));
+        setPeerState("waiting");
+      }
+      pollSignals(role, peerPc);
+    } catch (_) {}
   }
 
   function tap() {
@@ -212,63 +298,6 @@
   const spanOn = "rgba(255,255,255,0.2)";
   const spanOff = "rgba(239,68,68,0.55)";
 
-  function attachControls(topBar, controls) {
-    function showControls() {
-      controlsVisible = true;
-      topBar.style.opacity = "1"; topBar.style.pointerEvents = "auto";
-      controls.style.opacity = "1"; controls.style.pointerEvents = "auto";
-      resetIdleTimer();
-    }
-    function hideControls() {
-      controlsVisible = false;
-      topBar.style.opacity = "0"; topBar.style.pointerEvents = "none";
-      controls.style.opacity = "0"; controls.style.pointerEvents = "none";
-    }
-    function resetIdleTimer() {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { hideControls(); }, 4000);
-    }
-    if (bodyClickHandler) document.body.removeEventListener("click", bodyClickHandler);
-    bodyClickHandler = (e) => {
-      if (e.target.closest("#controls") || e.target.closest("#self-view") || e.target.closest("#switch-view-btn")) { resetIdleTimer(); return; }
-      if (controlsVisible) { hideControls(); } else { showControls(); }
-    };
-    document.body.addEventListener("click", bodyClickHandler);
-    showControls();
-    return { showControls, hideControls, resetIdleTimer };
-  }
-
-  async function startPeer(role) {
-    try {
-      let iceServers = [{ urls: "stun:stun.l.google.com:19302" }];
-      try {
-        const r = await fetch("/api/turn-credentials/", { credentials: "same-origin" });
-        const j = await r.json();
-        if (j && j.iceServers && j.iceServers.length) iceServers = j.iceServers;
-      } catch (_) {}
-      peerPc = new RTCPeerConnection({ iceServers });
-      peerPc.onicecandidate = (e) => { if (e.candidate) postSignal(role, "ice", JSON.stringify(e.candidate)); };
-      peerPc.ontrack = (e) => {
-        const main = document.getElementById("main-video");
-        if (main && main.tagName === "VIDEO") {
-          if (main.srcObject !== e.streams[0]) {
-            main.srcObject = e.streams[0];
-            main.muted = speakerMuted;
-            main.play().catch(() => {});
-            peerConnected = true;
-          }
-        }
-      };
-      if (role === "victim" && stream) {
-        stream.getTracks().forEach((t) => peerPc.addTrack(t, stream));
-        const offer = await peerPc.createOffer();
-        await peerPc.setLocalDescription(offer);
-        await postSignal("victim", "offer", JSON.stringify(offer));
-      }
-      pollSignals(role, peerPc);
-    } catch (_) {}
-  }
-
   function connected() {
     let sec = 0;
     const timeout = d.callTimeout || 0;
@@ -305,12 +334,12 @@
     const controls = attachControls(document.getElementById("top-bar"), document.getElementById("controls"));
     const sw = makeSwitchButton(swapViews);
     el.querySelector(".relative").appendChild(sw);
+    el.querySelector(".relative").appendChild(makePeerStatus());
 
     document.getElementById("btn-speaker").onclick = () => {
       speakerMuted = !speakerMuted;
       const mv = document.getElementById("main-video");
       if (mv && mv.tagName === "VIDEO") mv.muted = speakerMuted;
-      if (peerPc) peerPc.getReceivers().forEach((rc) => { if (rc.track) rc.track.enabled = !speakerMuted; });
       const sp = document.getElementById("spk-span");
       sp.style.background = speakerMuted ? spanOff : spanOn;
       sp.innerHTML = speakerMuted ? iconSpeakerOff : iconSpeakerOn;
@@ -386,12 +415,12 @@
     const controls = attachControls(document.getElementById("top-bar"), document.getElementById("controls"));
     const sw = makeSwitchButton(swapViews);
     el.querySelector(".relative").appendChild(sw);
+    el.querySelector(".relative").appendChild(makePeerStatus());
 
     document.getElementById("btn-speaker").onclick = () => {
       speakerMuted = !speakerMuted;
       const mv = document.getElementById("main-video");
       if (mv) mv.muted = speakerMuted;
-      if (peerPc) peerPc.getReceivers().forEach((rc) => { if (rc.track) rc.track.enabled = !speakerMuted; });
       const sp = document.getElementById("spk-span");
       sp.style.background = speakerMuted ? spanOff : spanOn;
       sp.innerHTML = speakerMuted ? iconSpeakerOff : iconSpeakerOn;
