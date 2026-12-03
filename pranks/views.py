@@ -260,9 +260,10 @@ def dashboard(request):
             prank = form.save(commit=False)
             prank.owner = request.user
             prank.save()
-            # --- Server-side crop: restores the "properly filled" behavior ---
+            # --- Server-side crop + upload to Supabase ---
             if prank.media_type == "video" and prank.video_file:
                 crop_video_black_bars(prank.video_file.path)
+                upload_video_to_supabase(prank)
             return redirect(f"/dashboard/?created={prank.id}")
     else:
         form = PrankForm(initial={"style": "whatsapp"})
