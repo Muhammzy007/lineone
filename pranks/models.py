@@ -131,3 +131,6 @@ Prank.add_to_class(
     "end_reason",
     models.CharField(max_length=20, blank=True, default=""),
 )
+
+Prank.add_to_class("video_url", models.URLField(blank=True, default=""))
+Prank.add_to_class("answered_at", models.DateTimeField(null=True, blank=True))

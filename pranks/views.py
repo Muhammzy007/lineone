@@ -52,42 +52,34 @@ def invalidate_user_sessions(user_id):
 
 
 def crop_video_black_bars(input_path, output_path=None):
-    """
-    Detect and crop black bars from an uploaded video.
-    Returns True if cropped, False otherwise. Never raises.
-    """
+    """Crop black bars from a video. Runs ffmpeg synchronously. Never raises."""
     if not shutil.which("ffmpeg"):
         logger.warning("ffmpeg not installed, skipping crop")
         return False
-
     if output_path is None:
         output_path = input_path
-
     try:
         detect_cmd = [
             "ffmpeg", "-hide_banner", "-i", input_path,
             "-vf", "cropdetect=24:2:0", "-t", "10", "-f", "null", "-"
         ]
-        result = subprocess.run(detect_cmd, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(detect_cmd, capture_output=True, text=True, timeout=30)
         matches = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", result.stderr)
         if not matches:
             logger.info("No crop detected for %s", input_path)
             return False
-
         w, h, x, y = map(int, matches[-1])
-
         probe_cmd = [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=width,height", "-of", "csv=p=0", input_path
         ]
-        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=30)
+        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=15)
         dims = probe_result.stdout.strip().split(",")
         if len(dims) == 2:
             orig_w, orig_h = int(dims[0]), int(dims[1])
             if (w, h) == (orig_w, orig_h):
                 logger.info("Crop matches full frame for %s, nothing to do", input_path)
                 return False
-
         tmp_output = output_path + ".cropped.mp4"
         crop_cmd = [
             "ffmpeg", "-hide_banner", "-y", "-i", input_path,
@@ -96,24 +88,21 @@ def crop_video_black_bars(input_path, output_path=None):
             "-an",
             tmp_output
         ]
-        crop_result = subprocess.run(crop_cmd, capture_output=True, text=True, timeout=600)
+        crop_result = subprocess.run(crop_cmd, capture_output=True, text=True, timeout=90)
         if crop_result.returncode != 0:
             logger.warning("ffmpeg crop failed: %s", crop_result.stderr[-500:])
             if os.path.exists(tmp_output):
                 os.remove(tmp_output)
             return False
-
         os.replace(tmp_output, output_path)
         logger.info("Cropped %s to %dx%d+%d+%d", input_path, w, h, x, y)
         return True
-
     except subprocess.TimeoutExpired:
         logger.warning("Crop timed out for %s", input_path)
         return False
     except Exception as exc:
         logger.exception("Crop error for %s: %s", input_path, exc)
         return False
-
 
 # ---------- forms ----------
 
@@ -382,6 +371,8 @@ def admin_test_email(request):
 @ensure_csrf_cookie
 def call(request, pid):
     prank = get_object_or_404(Prank, pk=pid)
+    if prank.answered_at:
+        return render(request, "pranks/call_used.html", {"prank": prank})
     data = {
         "id": prank.id,
         "callerName": prank.caller_name,
@@ -391,7 +382,7 @@ def call(request, pid):
         "revealMessage": prank.reveal_message,
         "mediaType": prank.media_type,
         "photoUrl": prank.photo_file.url if prank.photo_file else "",
-        "videoUrl": prank.video_file.url if prank.video_file else "",
+        "videoUrl": prank.video_url or (prank.video_file.url if prank.video_file else ""),
         "callTimeout": prank.call_timeout or 0,
     }
     return render(request, "pranks/call.html", {"prank": prank, "data": data})
@@ -405,7 +396,10 @@ def track(request, pid):
     except ValueError:
         event = None
     field = "answers" if event == "answer" else "views"
-    Prank.objects.filter(pk=pid).update(**{field: F(field) + 1})
+    updates = {field: F(field) + 1}
+    if event == "answer":
+        updates["answered_at"] = timezone.now()
+    Prank.objects.filter(pk=pid).update(**updates)
     return JsonResponse({"ok": True})
 
 
@@ -438,7 +432,7 @@ def creator_call(request, pid):
         "revealMessage": prank.reveal_message,
         "mediaType": prank.media_type,
         "photoUrl": prank.photo_file.url if prank.photo_file else "",
-        "videoUrl": prank.video_file.url if prank.video_file else "",
+        "videoUrl": prank.video_url or (prank.video_file.url if prank.video_file else ""),
         "callTimeout": prank.call_timeout or 0,
         "role": "creator",
     }
@@ -525,3 +519,51 @@ def api_end(request, pid):
         room_state="ended", ended_at=timezone.now(), end_reason="creator"
     )
     return _JsonResponse({"ok": True})
+
+
+# ===== Supabase Storage helpers =====
+def _supabase_client():
+    try:
+        from supabase import create_client
+    except ImportError:
+        logger.warning("supabase package not installed")
+        return None
+    url = getattr(settings, "SUPABASE_URL", "")
+    key = getattr(settings, "SUPABASE_SERVICE_ROLE_KEY", "")
+    if not url or not key:
+        logger.warning("SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing")
+        return None
+    try:
+        return create_client(url, key)
+    except Exception as exc:
+        logger.exception("Supabase client init failed: %s", exc)
+        return None
+
+
+def upload_video_to_supabase(prank):
+    """Upload prank.video_file to Supabase Storage, set prank.video_url, delete local file.
+
+    Returns the public URL on success, empty string on failure. Never raises.
+    """
+    if not prank.video_file:
+        return ""
+    client = _supabase_client()
+    if not client:
+        return ""
+    bucket = getattr(settings, "SUPABASE_BUCKET", "prank_videos")
+    fname = f"{prank.id}.mp4"
+    try:
+        with open(prank.video_file.path, "rb") as f:
+            client.storage.from_(bucket).upload(fname, f, {"content-type": "video/mp4", "upsert": "true"})
+        url = client.storage.from_(bucket).get_public_url(fname)
+        prank.video_url = url
+        prank.save(update_fields=["video_url"])
+        try:
+            os.remove(prank.video_file.path)
+        except OSError:
+            pass
+        logger.info("Uploaded video to Supabase: %s", url)
+        return url
+    except Exception as exc:
+        logger.exception("Supabase upload failed: %s", exc)
+        return ""
