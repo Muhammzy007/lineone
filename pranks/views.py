@@ -440,6 +440,7 @@ def creator_call(request, pid):
     return render(request, "pranks/creator_call.html", {"prank": prank, "data": data})
 
 
+@csrf_exempt
 @require_http_methods(["POST"])
 def api_signal_post(request, pid):
     """Both sides POST signalling rows here. Victim identified by pid + side=victim."""
@@ -519,6 +520,7 @@ def api_end(request, pid):
     Prank.objects.filter(pk=pid).update(
         room_state="ended", ended_at=timezone.now(), end_reason="creator"
     )
+    CallSignal.objects.create(prank=prank, side="creator", kind="end", payload="")
     return _JsonResponse({"ok": True})
 
 
