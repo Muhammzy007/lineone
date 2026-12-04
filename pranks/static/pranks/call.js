@@ -530,7 +530,6 @@
       </svg>
       <h2 class="text-2xl font-bold text-white">Call ended</h2>
       <p class="text-sm text-slate-400">Duration ${durText}</p>
-      <p class="mt-2 text-xs text-slate-500">You can close this tab now.</p>
     </div>`;
     if (isCreator) { setTimeout(() => { window.location.href = "/dashboard/"; }, 5000); }
   }
